@@ -1093,7 +1093,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mesh-acp"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-claude"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "mesh-core",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-codex"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "mesh-core",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-core"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "serde",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-mcp"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-pro"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "axum",
  "reqwest",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-telemetry"
-version = "0.0.4"
+version = "0.0.6"
 dependencies = [
  "mesh-core",
  "metrics",
