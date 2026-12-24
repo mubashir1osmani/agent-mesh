@@ -4,7 +4,7 @@ pub enum AccountError {
     Io(#[from] std::io::Error),
     #[error("could not read credentials: {0}")]
     Decode(#[from] serde_json::Error),
-    #[error("token was rejected")]
+    #[error("the relay rejected this token; run `agent-mesh login` to log in again")]
     Unauthorized,
 
     #[error("{0}")]

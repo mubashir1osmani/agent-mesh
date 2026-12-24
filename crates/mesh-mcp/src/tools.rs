@@ -1056,7 +1056,12 @@ impl MeshServer {
             }
         };
         if let Ok(login) = board_login(&self.identity) {
-            session::trace(&login.link(), tool, args, ok, &error).await;
+            // Not awaited: most tools only need this machine, and must not wait on a relay that is
+            // slow or gone.
+            let (tool, args) = (tool.to_owned(), args.to_owned());
+            tokio::spawn(async move {
+                session::trace(&login.link(), &tool, &args, ok, &error).await;
+            });
         }
         result
     }

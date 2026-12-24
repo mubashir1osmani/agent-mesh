@@ -1,3 +1,4 @@
+use crate::entitlement::Store;
 use crate::error::AccountError;
 use crate::http::ApiClient;
 use crate::protocol::{
@@ -15,6 +16,7 @@ pub struct TaskFields<'a> {
 
 pub struct RelayClient {
     http: ApiClient,
+    store: Store,
     api_base: String,
     token: String,
     machine_id: String,
@@ -28,14 +30,47 @@ impl RelayClient {
     ) -> Result<Self, AccountError> {
         Ok(Self {
             http: ApiClient::new()?,
+            store: Store::from_env(),
             api_base: api_base.into().trim_end_matches('/').to_owned(),
             token: token.into(),
             machine_id: machine_id.into(),
         })
     }
 
+    /// Where the plan cached for this login lives, when it is not the user's own config directory.
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.store = store;
+        self
+    }
+
     pub fn machine_id(&self) -> &str {
         &self.machine_id
+    }
+
+    async fn post_json<T: serde::Serialize>(
+        &self,
+        url: &str,
+        body: &T,
+        timeout: Duration,
+    ) -> Result<String, AccountError> {
+        self.http
+            .post_json(url, &self.token, body, timeout)
+            .await
+            .inspect_err(|err| self.noticed(err))
+    }
+
+    async fn get_json(&self, url: &str, timeout: Duration) -> Result<String, AccountError> {
+        self.http
+            .get_json(url, &self.token, timeout)
+            .await
+            .inspect_err(|err| self.noticed(err))
+    }
+
+    /// Any request can be the first to learn that the token was revoked, not just the one that
+    /// asks about the account.
+    fn noticed(&self, err: &AccountError) {
+        self.store
+            .drop_if_rejected(err, &self.api_base, &self.token);
     }
 
     pub async fn register(&self, nodes: &[RegisteredNode]) -> Result<(), AccountError> {
@@ -44,8 +79,7 @@ impl RelayClient {
             machine_id: self.machine_id.clone(),
             nodes: nodes.to_vec(),
         };
-        self.http
-            .post_json(&url, &self.token, &body, Duration::from_secs(10))
+        self.post_json(&url, &body, Duration::from_secs(10))
             .await
             .map(|_| ())
     }
@@ -78,10 +112,7 @@ impl RelayClient {
         };
         let timeout =
             Duration::from_millis(wait_ms.saturating_add(5_000)).max(Duration::from_secs(10));
-        let raw = self
-            .http
-            .post_json(&url, &self.token, &body, timeout)
-            .await?;
+        let raw = self.post_json(&url, &body, timeout).await?;
         let parsed: PollResponse = serde_json::from_str(&raw)?;
         Ok(parsed.messages)
     }
@@ -108,33 +139,26 @@ impl RelayClient {
 
     async fn post_send(&self, body: SendBody) -> Result<SendAck, AccountError> {
         let url = format!("{}/v1/relay/send", self.api_base);
-        let raw = self
-            .http
-            .post_json(&url, &self.token, &body, Duration::from_secs(10))
-            .await?;
+        let raw = self.post_json(&url, &body, Duration::from_secs(10)).await?;
         serde_json::from_str(&raw).map_err(AccountError::from)
     }
 
     pub async fn surface(&self, ids: &[String]) -> Result<(), AccountError> {
         let url = format!("{}/v1/relay/surface", self.api_base);
-        self.http
-            .post_json(
-                &url,
-                &self.token,
-                &SurfaceBody { ids: ids.to_vec() },
-                Duration::from_secs(10),
-            )
-            .await
-            .map(|_| ())
+        self.post_json(
+            &url,
+            &SurfaceBody { ids: ids.to_vec() },
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn receipts(&self, ids: &[String]) -> Result<Vec<Receipt>, AccountError> {
         let url = format!("{}/v1/relay/receipts", self.api_base);
         let raw = self
-            .http
             .post_json(
                 &url,
-                &self.token,
                 &ReceiptQuery { ids: ids.to_vec() },
                 Duration::from_secs(10),
             )
@@ -145,10 +169,7 @@ impl RelayClient {
 
     pub async fn allowlist(&self) -> Result<Vec<String>, AccountError> {
         let url = format!("{}/v1/allow", self.api_base);
-        let raw = self
-            .http
-            .get_json(&url, &self.token, Duration::from_secs(10))
-            .await?;
+        let raw = self.get_json(&url, Duration::from_secs(10)).await?;
         let parsed: AllowList = serde_json::from_str(&raw)?;
         Ok(parsed.emails)
     }
@@ -156,8 +177,7 @@ impl RelayClient {
     pub async fn ack(&self, ids: &[String]) -> Result<(), AccountError> {
         let url = format!("{}/v1/relay/ack", self.api_base);
         let body = AckBody { ids: ids.to_vec() };
-        self.http
-            .post_json(&url, &self.token, &body, Duration::from_secs(10))
+        self.post_json(&url, &body, Duration::from_secs(10))
             .await
             .map(|_| ())
     }
@@ -184,17 +204,15 @@ impl RelayClient {
 
     pub async fn allow_email(&self, email: &str) -> Result<(), AccountError> {
         let url = format!("{}/v1/allow", self.api_base);
-        self.http
-            .post_json(
-                &url,
-                &self.token,
-                &AllowBody {
-                    email: email.to_owned(),
-                },
-                Duration::from_secs(10),
-            )
-            .await
-            .map(|_| ())
+        self.post_json(
+            &url,
+            &AllowBody {
+                email: email.to_owned(),
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn team_post<T: serde::Serialize>(
@@ -203,10 +221,7 @@ impl RelayClient {
         body: &T,
     ) -> Result<TeamState, AccountError> {
         let url = format!("{}{path}", self.api_base);
-        let raw = self
-            .http
-            .post_json(&url, &self.token, body, Duration::from_secs(10))
-            .await?;
+        let raw = self.post_json(&url, body, Duration::from_secs(10)).await?;
         serde_json::from_str(&raw).map_err(AccountError::from)
     }
 
@@ -257,10 +272,7 @@ impl RelayClient {
             self.api_base,
             urlencoding_component(node)
         );
-        let raw = self
-            .http
-            .get_json(&url, &self.token, Duration::from_secs(30))
-            .await?;
+        let raw = self.get_json(&url, Duration::from_secs(30)).await?;
         serde_json::from_str(&raw).map_err(AccountError::from)
     }
 
@@ -340,10 +352,7 @@ impl RelayClient {
         body: &serde_json::Value,
     ) -> Result<T, AccountError> {
         let url = format!("{}{path}", self.api_base);
-        let raw = self
-            .http
-            .post_json(&url, &self.token, body, Duration::from_secs(15))
-            .await?;
+        let raw = self.post_json(&url, body, Duration::from_secs(15)).await?;
         serde_json::from_str(&raw).map_err(AccountError::from)
     }
 
@@ -353,8 +362,7 @@ impl RelayClient {
         body: &serde_json::Value,
     ) -> Result<(), AccountError> {
         let url = format!("{}/v1/sessions/{session_id}/events", self.api_base);
-        self.http
-            .post_json(&url, &self.token, body, Duration::from_secs(10))
+        self.post_json(&url, body, Duration::from_secs(10))
             .await
             .map(|_| ())
     }
@@ -365,10 +373,7 @@ impl RelayClient {
             self.api_base,
             urlencoding_component(&self.machine_id)
         );
-        let raw = self
-            .http
-            .get_json(&url, &self.token, Duration::from_secs(10))
-            .await?;
+        let raw = self.get_json(&url, Duration::from_secs(10)).await?;
         let parsed: PeersResponse = serde_json::from_str(&raw)?;
         Ok(parsed.peers)
     }
