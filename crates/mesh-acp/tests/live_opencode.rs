@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::await_holding_lock)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::await_holding_lock
+)]
 //! Integration tests against the real `opencode acp` binary.
 //!
 //! These drive an actual agent process and a real (free) model, because the behaviour under test
@@ -185,7 +190,10 @@ async fn attached_session_can_still_be_prompted() {
     second.attach(&vendor, &cwd).await.expect("session/load");
 
     let reply = second
-        .prompt(&vendor, "What word did I ask you to remember? One word only.")
+        .prompt(
+            &vendor,
+            "What word did I ask you to remember? One word only.",
+        )
         .await
         .expect("prompt after attach should work");
 
