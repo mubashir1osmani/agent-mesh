@@ -138,7 +138,7 @@ fn classify(status: u16, body: String) -> Result<String, AccountError> {
     let message = error_message(&body);
     match status {
         401 => Err(AccountError::Unauthorized),
-        403 => Err(AccountError::NotPro(message)),
+        402 | 403 => Err(AccountError::NotPro(message)),
         404 => Err(AccountError::Unknown(message)),
         _ => Err(AccountError::Api {
             status,
