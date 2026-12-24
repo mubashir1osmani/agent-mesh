@@ -1,3 +1,4 @@
+use crate::client;
 use mesh_pro::{ApiClient, DevicePoll, Entitlement, Store};
 use std::time::{Duration, SystemTime};
 
@@ -44,6 +45,7 @@ pub async fn login(
     let api = ApiClient::new()?;
     if let Some(token) = token {
         let ent = store.login_with_token(&api, &api_base, &token).await?;
+        client::refresh_account().await;
         println!("Logged in.");
         print_entitlement(&ent);
         return Ok(());
@@ -82,6 +84,7 @@ pub async fn login(
                     cache_ttl_seconds,
                 };
                 store.save_session(&api_base, &token, &ent)?;
+                client::refresh_account().await;
                 println!("Logged in.");
                 print_entitlement(&ent);
                 return Ok(());
@@ -90,8 +93,9 @@ pub async fn login(
     }
 }
 
-pub fn logout() -> Result<(), Box<dyn std::error::Error>> {
+pub async fn logout() -> Result<(), Box<dyn std::error::Error>> {
     mesh_pro::logout()?;
+    client::refresh_account().await;
     println!("Logged out.");
     Ok(())
 }
@@ -103,7 +107,10 @@ pub async fn status() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     let api = ApiClient::new()?;
-    match store.status(&api).await {
+    let answer = store.status(&api).await;
+    // Good news or bad, the hub should not go on with what it heard before.
+    client::refresh_account().await;
+    match answer {
         Ok(status) => {
             println!("  api: {}", status.api_base.unwrap_or_default());
             if let Some(email) = &status.email {
@@ -117,11 +124,14 @@ pub async fn status() -> Result<(), Box<dyn std::error::Error>> {
                 None => println!("  plan: unknown"),
             }
             println!("  pro: {}", if status.pro { "yes" } else { "no" });
+            if let Some(notice) = &status.notice {
+                println!("  note: {notice}");
+            }
             if status.offline {
                 println!("  offline, using the cached answer");
-            }
-            if let Some(until) = status.cache_valid_until_unix {
-                println!("  cache valid until unix {until}");
+                if let Some(until) = status.cache_valid_until_unix {
+                    println!("  cache valid until unix {until}");
+                }
             }
             Ok(())
         }

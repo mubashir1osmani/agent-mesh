@@ -189,6 +189,8 @@ pub enum Request {
         discover_in: Option<String>,
     },
     Usage,
+    /// The account may just have changed (`agent-mesh status`, `login`, `logout`), so check it now.
+    RefreshAccount,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -667,6 +669,10 @@ impl Hub {
                     })
                     .collect();
                 Ok(serde_json::json!(usage))
+            }
+            Request::RefreshAccount => {
+                relay_bridge::refresh_account(self);
+                Ok(serde_json::Value::Null)
             }
         }
     }
@@ -1431,14 +1437,20 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
 
+    #[derive(Default)]
     struct RecordingRelay {
         sent: Mutex<Vec<String>>,
         from_nodes: Mutex<Vec<String>>,
+        /// What a send fails with, if it should.
+        refusal: Option<fn(String) -> RemoteError>,
     }
 
     #[async_trait]
     impl RemoteMesh for RecordingRelay {
         async fn send(&self, message: &Outbound) -> Result<mesh_pro::SendAck, RemoteError> {
+            if let Some(refusal) = self.refusal {
+                return Err(refusal("the relay said no".to_owned()));
+            }
             self.sent.lock().unwrap().push(message.to_node.clone());
             self.from_nodes
                 .lock()
@@ -1659,22 +1671,8 @@ mod tests {
     async fn a_pro_hub_forwards_to_the_relay_and_lists_the_peer() {
         let hub = hub();
         register(&hub, "a").await;
-        let record = Arc::new(RecordingRelay {
-            sent: Mutex::new(Vec::new()),
-            from_nodes: Mutex::new(Vec::new()),
-        });
-        relay_bridge::install_for_test(
-            &hub,
-            record.clone(),
-            vec![mesh_pro::PeerNode {
-                machine_id: "m2".to_owned(),
-                id: "claude-9".to_owned(),
-                name: Some("remote-reviewer".to_owned()),
-                agent: "claude".to_owned(),
-                email: None,
-                last_seen: 0,
-            }],
-        );
+        let record = Arc::new(RecordingRelay::default());
+        relay_bridge::install_for_test(&hub, record.clone(), vec![peer()]);
 
         let sent = hub
             .dispatch(send("a", "remote:m2:claude-9", 0))
@@ -1698,6 +1696,40 @@ mod tests {
         assert!(listed.iter().any(|node| {
             node.id == "remote:m2:claude-9" && node.machine_id.as_deref() == Some("m2")
         }));
+    }
+
+    /// A rejected token is no good for anything. Any other refusal can be about the recipient.
+    #[tokio::test]
+    async fn only_a_rejected_token_takes_the_remote_peers_away() {
+        let refusals: [(fn(String) -> RemoteError, usize); 3] = [
+            (RemoteError::Rejected, 0),
+            (RemoteError::NotPro, 1),
+            (RemoteError::Failed, 1),
+        ];
+        for (refusal, peers_left) in refusals {
+            let hub = hub();
+            register(&hub, "a").await;
+            register(&hub, "b").await;
+            let relay = RecordingRelay {
+                refusal: Some(refusal),
+                ..RecordingRelay::default()
+            };
+            relay_bridge::install_for_test(&hub, Arc::new(relay), vec![peer()]);
+
+            let err = hub
+                .dispatch(send("a", "remote-reviewer", 0))
+                .await
+                .unwrap_err()
+                .message;
+            assert_eq!(err, "the relay said no");
+
+            let listed: Vec<Node> =
+                serde_json::from_value(hub.dispatch(Request::List).await.unwrap()).unwrap();
+            let remote = listed.iter().filter(|node| node.machine_id.is_some());
+            assert_eq!(remote.count(), peers_left);
+            let sent = hub.dispatch(send("a", "b", 0)).await.unwrap();
+            assert_eq!(sent["delivery"], "queued");
+        }
     }
 
     #[tokio::test]
@@ -1732,6 +1764,17 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["from"], "remote:m2:claude-9");
         assert_eq!(messages[0]["text"], "hi");
+    }
+
+    fn peer() -> mesh_pro::PeerNode {
+        mesh_pro::PeerNode {
+            machine_id: "m2".to_owned(),
+            id: "claude-9".to_owned(),
+            name: Some("remote-reviewer".to_owned()),
+            agent: "claude".to_owned(),
+            email: None,
+            last_seen: 0,
+        }
     }
 
     /// Names are only set by `spawn`, which needs tmux, so tests set them on the stored node.

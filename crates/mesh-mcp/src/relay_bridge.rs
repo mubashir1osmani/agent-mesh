@@ -1,7 +1,7 @@
 use super::{Hub, Message, Node};
 use async_trait::async_trait;
 use mesh_core::AgentTransport;
-use mesh_pro::{PeerNode, RegisteredNode, RelayMessage};
+use mesh_pro::{AccountError, PeerNode, RegisteredNode, RelayMessage};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -12,9 +12,16 @@ const AUTO: u8 = 0;
 const FORCE_ON: u8 = 1;
 const FORCE_OFF: u8 = 2;
 
+/// How often a hub without remote access asks the relay whether that has changed, and so how long
+/// an upgrade can go unnoticed when nobody runs `agent-mesh status` or messages a remote node.
+const RECHECK: Duration = Duration::from_secs(5);
+/// A rejected token stays rejected. What ends the wait is a new login, and that wakes the hub.
+const RECHECK_REJECTED: Duration = Duration::from_secs(30);
+
 pub(super) struct RelayHandle {
     mode: AtomicU8,
     enabled: AtomicBool,
+    account_changed: tokio::sync::Notify,
     slot: Mutex<Option<Slot>>,
     peers: Mutex<Vec<PeerNode>>,
     surfaced: Mutex<HashSet<String>>,
@@ -31,11 +38,17 @@ impl RelayHandle {
         Self {
             mode: AtomicU8::new(AUTO),
             enabled: AtomicBool::new(false),
+            account_changed: tokio::sync::Notify::new(),
             slot: Mutex::new(None),
             peers: Mutex::new(Vec::new()),
             surfaced: Mutex::new(HashSet::new()),
             wake_budget: Mutex::new(crate::wake::Budget::new(wake_limit)),
         }
+    }
+
+    /// Wait out `limit`, or less if the account may have changed.
+    async fn pause(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, self.account_changed.notified()).await;
     }
 }
 
@@ -51,13 +64,20 @@ pub(crate) struct Outbound {
 #[derive(Debug)]
 pub(crate) enum RemoteError {
     Unknown(String),
+    /// The token is revoked or was never valid.
+    Rejected(String),
+    /// The token is good, but the relay will not do this for the account behind it.
+    NotPro(String),
     Failed(String),
 }
 
 impl std::fmt::Display for RemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unknown(message) | Self::Failed(message) => f.write_str(message),
+            Self::Unknown(message)
+            | Self::Rejected(message)
+            | Self::NotPro(message)
+            | Self::Failed(message) => f.write_str(message),
         }
     }
 }
@@ -130,38 +150,47 @@ impl RemoteMesh for LiveRemote {
     }
 }
 
-fn remote_error(err: mesh_pro::AccountError) -> RemoteError {
+fn remote_error(err: AccountError) -> RemoteError {
     match err {
-        mesh_pro::AccountError::Unknown(message) => RemoteError::Unknown(message),
-        mesh_pro::AccountError::NotPro(message) => RemoteError::Failed(message),
+        AccountError::Unknown(message) => RemoteError::Unknown(message),
+        AccountError::Unauthorized => RemoteError::Rejected(err.to_string()),
+        AccountError::NotPro(message) => RemoteError::NotPro(message),
         other => RemoteError::Failed(other.to_string()),
     }
 }
 
 pub(super) async fn run(hub: Arc<Hub>) {
-    let mut was_on = false;
     loop {
-        let on = mesh_pro::logged_in() && mesh_pro::pro_enabled().await;
-        if on != was_on {
-            if on {
-                tracing::info!("relay enabled");
-            } else if was_on {
-                tracing::info!("relay disabled");
-                disable(&hub);
-            }
-            was_on = on;
-        }
-        if !on {
-            let pause = if mesh_pro::logged_in() { 30 } else { 5 };
-            tokio::time::sleep(Duration::from_secs(pause)).await;
+        // While syncing, the relay itself refuses the first request after the plan ends, so the
+        // cached answer will do. Without remote access there is no such signal: keep asking.
+        let pro = if hub.relay.enabled.load(Ordering::Acquire) {
+            Ok(mesh_pro::pro_enabled().await)
+        } else {
+            mesh_pro::refresh_pro().await
+        };
+        if !matches!(pro, Ok(true)) {
+            disable(&hub);
+            let rejected = matches!(pro, Err(AccountError::Unauthorized));
+            let limit = if rejected { RECHECK_REJECTED } else { RECHECK };
+            hub.relay.pause(limit).await;
             continue;
         }
-        hub.relay.enabled.store(true, Ordering::Release);
+        if !hub.relay.enabled.swap(true, Ordering::AcqRel) {
+            tracing::info!("relay enabled");
+        }
         if let Err(err) = sync(&hub).await {
             tracing::warn!(%err, "crewmesh relay sync failed");
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            if matches!(err, RemoteError::Rejected(_) | RemoteError::NotPro(_)) {
+                disable(&hub);
+            }
+            hub.relay.pause(RECHECK).await;
         }
     }
+}
+
+/// Look at the account now rather than at the next check. For when it was just seen to change.
+pub(super) fn refresh_account(hub: &Hub) {
+    hub.relay.account_changed.notify_one();
 }
 
 pub(super) async fn try_remote(
@@ -173,12 +202,13 @@ pub(super) async fn try_remote(
 ) -> Result<Option<serde_json::Value>, String> {
     let explicit = mesh_pro::parse_remote_target(to);
     let addressed = node_email(to);
-    let enabled = pro_on(hub, explicit.is_some() || addressed.is_some()).await;
-    if explicit.is_none() && addressed.is_none() && !enabled {
-        return Ok(None);
-    }
-    if !enabled {
-        return Err(mesh_pro::upgrade_message());
+    let remote_only = explicit.is_some() || addressed.is_some();
+    if !pro_on(hub, remote_only).await? {
+        return if remote_only {
+            Err(mesh_pro::upgrade_message())
+        } else {
+            Ok(None)
+        };
     }
 
     let from_label = hub.with(|state| {
@@ -242,7 +272,13 @@ pub(super) async fn try_remote(
         Err(RemoteError::Unknown(message)) => {
             Err(format!("{message}; call list_nodes to see who is online"))
         }
-        Err(RemoteError::Failed(message)) => Err(message),
+        Err(RemoteError::Rejected(message)) => {
+            disable(hub);
+            Err(message)
+        }
+        // Not a reason to go offline: this can be about the recipient. If it is about the plan, the
+        // next sync is refused too.
+        Err(RemoteError::NotPro(message) | RemoteError::Failed(message)) => Err(message),
     }
 }
 
@@ -350,18 +386,15 @@ pub(crate) fn force_free_for_test(hub: &Hub) {
     hub.relay.enabled.store(false, Ordering::Release);
 }
 
-async fn sync(hub: &Hub) -> Result<(), String> {
-    let remote = ensure(hub)?;
+async fn sync(hub: &Hub) -> Result<(), RemoteError> {
+    let remote = ensure(hub).map_err(RemoteError::Failed)?;
     let nodes = local_nodes(hub);
-    remote
-        .register(&nodes)
-        .await
-        .map_err(|err| err.to_string())?;
-    let peers = remote.peers().await.map_err(|err| err.to_string())?;
+    remote.register(&nodes).await?;
+    let peers = remote.peers().await?;
     *lock(&hub.relay.peers) = peers;
     let allowed = remote.allowlist().await.unwrap_or_default();
     let mut acked = Vec::new();
-    for message in remote.poll(2_000).await.map_err(|err| err.to_string())? {
+    for message in remote.poll(2_000).await? {
         let id = message.id.clone();
         if id.is_empty() {
             let _ = deliver(hub, message).await;
@@ -381,16 +414,13 @@ async fn sync(hub: &Hub) -> Result<(), String> {
             wake_idle(hub, &handed, &message, &allowed).await
         };
         if shown {
-            remote
-                .surface(std::slice::from_ref(&id))
-                .await
-                .map_err(|err| err.to_string())?;
+            remote.surface(std::slice::from_ref(&id)).await?;
             lock(&hub.relay.surfaced).insert(id.clone());
             acked.push(id);
         }
     }
     if !acked.is_empty() {
-        remote.ack(&acked).await.map_err(|err| err.to_string())?;
+        remote.ack(&acked).await?;
     }
     Ok(())
 }
@@ -488,9 +518,6 @@ fn remote_for(hub: &Hub) -> Result<Arc<dyn RemoteMesh>, String> {
     if hub.relay.mode.load(Ordering::Acquire) == FORCE_ON {
         return current(hub).ok_or_else(|| "relay is not connected".to_owned());
     }
-    if let Some(remote) = current(hub) {
-        return Ok(remote);
-    }
     ensure(hub)
 }
 
@@ -501,27 +528,30 @@ fn current(hub: &Hub) -> Option<Arc<dyn RemoteMesh>> {
 }
 
 fn disable(hub: &Hub) {
-    hub.relay.enabled.store(false, Ordering::Release);
+    if hub.relay.enabled.swap(false, Ordering::AcqRel) {
+        tracing::info!("relay disabled");
+    }
     *lock(&hub.relay.slot) = None;
     *lock(&hub.relay.peers) = Vec::new();
     lock(&hub.relay.surfaced).clear();
 }
 
-async fn pro_on(hub: &Hub, explicit: bool) -> bool {
+/// Whether to hand a message to the relay. While that is off, only a target that must be on another
+/// machine is worth asking the relay about; any other name is most likely a local one that is gone.
+async fn pro_on(hub: &Hub, remote_only: bool) -> Result<bool, String> {
     match hub.relay.mode.load(Ordering::Acquire) {
-        FORCE_ON => true,
-        FORCE_OFF => false,
+        FORCE_ON => Ok(true),
+        FORCE_OFF => Ok(false),
+        _ if hub.relay.enabled.load(Ordering::Acquire) => Ok(true),
+        _ if !remote_only => Ok(false),
         _ => {
-            if hub.relay.enabled.load(Ordering::Acquire) {
-                return true;
+            let pro = mesh_pro::refresh_pro()
+                .await
+                .map_err(|err| err.to_string())?;
+            if pro {
+                refresh_account(hub);
             }
-
-            if !explicit || !mesh_pro::logged_in() {
-                return false;
-            }
-            let on = mesh_pro::pro_enabled().await;
-            hub.relay.enabled.store(on, Ordering::Release);
-            on
+            Ok(pro)
         }
     }
 }

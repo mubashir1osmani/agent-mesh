@@ -438,10 +438,6 @@ pub fn upgrade_message() -> String {
     "cross-machine messaging needs a Pro account. Run `agent-mesh login`.".to_owned()
 }
 
-pub fn logged_in() -> bool {
-    Store::from_env().load().is_some()
-}
-
 pub fn logout() -> Result<(), AccountError> {
     let dir = config_dir();
     for name in [CREDENTIALS_FILE, CACHE_FILE] {
