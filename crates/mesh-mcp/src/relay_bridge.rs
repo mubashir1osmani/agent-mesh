@@ -392,6 +392,10 @@ async fn sync(hub: &Hub) -> Result<(), RemoteError> {
     remote.register(&nodes).await?;
     let peers = remote.peers().await?;
     *lock(&hub.relay.peers) = peers;
+    if nodes.is_empty() {
+        hub.relay.pause(Duration::from_millis(250)).await;
+        return Ok(());
+    }
     let allowed = remote.allowlist().await.unwrap_or_default();
     let mut acked = Vec::new();
     for message in remote.poll(2_000).await? {
