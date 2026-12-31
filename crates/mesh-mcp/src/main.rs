@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "login" => return account_cmd::login(args).await,
-            "logout" => return account_cmd::logout(),
+            "logout" => return account_cmd::logout().await,
             "status" | "whoami" => return account_cmd::status().await,
             "team" => return team::run(args).await,
             "allow" => return team::allow(args).await,

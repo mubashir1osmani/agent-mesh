@@ -339,9 +339,10 @@ mod tests {
 
     #[test]
     fn agents_without_a_positional_prompt_get_their_flag() {
-        assert_eq!(command_line("opencode", "opencode", Some("hi")), vec![
-            "opencode", "--prompt", "hi"
-        ]);
+        assert_eq!(
+            command_line("opencode", "opencode", Some("hi")),
+            vec!["opencode", "--prompt", "hi"]
+        );
         let gemini = command_line("gemini", "gemini", Some("hi"));
         assert_eq!(&gemini[gemini.len() - 2..], ["-i", "hi"]);
     }

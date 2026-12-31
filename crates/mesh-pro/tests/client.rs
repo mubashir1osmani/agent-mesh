@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,9 +83,53 @@ async fn a_free_token_is_refused_and_an_unknown_token_is_unauthorized() {
         .unwrap_err();
     assert!(matches!(err, AccountError::NotPro(_)));
 
-    let unknown = RelayClient::new(&base, "nope", "machine-a").unwrap();
+    let unpaid = RelayClient::new(&base, "unpaid-token", "machine-a").unwrap();
+    let err = unpaid.poll(0).await.unwrap_err();
+    assert!(matches!(err, AccountError::NotPro(_)));
+
+    let unknown = RelayClient::new(&base, "nope", "machine-a")
+        .unwrap()
+        .with_store(account_in(&scratch("nobody")));
     let err = unknown.poll(0).await.unwrap_err();
     assert!(matches!(err, AccountError::Unauthorized));
+}
+
+#[tokio::test]
+async fn any_request_with_a_revoked_token_drops_the_plan_cached_for_it() {
+    let base = spawn().await;
+    let dir = scratch("revoked");
+    let account = || account_in(&dir);
+    let pro = Entitlement {
+        plan: "pro".into(),
+        pro: true,
+        account_id: "acct_1".into(),
+        email: None,
+        cache_ttl_seconds: 900,
+    };
+    let client = |token: &str| {
+        RelayClient::new(&base, token, "machine-a")
+            .unwrap()
+            .with_store(account())
+    };
+
+    account().save_session(&base, "revoked", &pro).unwrap();
+    let cached = dir.join("entitlement.json");
+    // Neither of these says anything about the login that is saved here.
+    client("free-token").poll(0).await.unwrap_err();
+    client("someone-else").poll(0).await.unwrap_err();
+    assert!(cached.exists());
+
+    let err = client("revoked").poll(0).await.unwrap_err();
+    assert!(matches!(err, AccountError::Unauthorized));
+    assert!(!cached.exists(), "after a POST");
+
+    account().save_session(&base, "revoked", &pro).unwrap();
+    let err = client("revoked").peers().await.unwrap_err();
+    assert!(matches!(err, AccountError::Unauthorized));
+    assert!(!cached.exists(), "after a GET");
+
+    assert!(account().load().is_some(), "the login itself stays");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -103,6 +148,17 @@ async fn login_and_entitlement_use_the_client_shapes() {
         .unwrap();
     assert!(entitlement.pro);
     assert_eq!(entitlement.account_id, "acct_1");
+}
+
+/// A rejected token makes the client clean up after it, which must not happen in the account
+/// directory of whoever runs the tests.
+fn account_in(dir: &Path) -> mesh_pro::Store {
+    let clock = Arc::new(|| 1_000);
+    mesh_pro::Store::new(dir.to_owned(), clock, 86_400, Duration::from_secs(2))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("mesh-pro-{name}-{}", std::process::id()))
 }
 
 async fn spawn() -> String {
@@ -156,6 +212,7 @@ fn pro_token(headers: &HeaderMap) -> Result<String, StatusCode> {
     match bearer(headers).as_deref() {
         Some("pro-token") => Ok("pro-token".to_owned()),
         Some("free-token") => Err(StatusCode::FORBIDDEN),
+        Some("unpaid-token") => Err(StatusCode::PAYMENT_REQUIRED),
         _ => Err(StatusCode::UNAUTHORIZED),
     }
 }

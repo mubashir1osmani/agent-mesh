@@ -96,6 +96,13 @@ pub async fn call_if_running(request: &Request) -> Option<serde_json::Value> {
     exchange(stream, request).await.ok()
 }
 
+/// Have a running hub look at the account now. Best effort: a hub that is busy, or too old to know
+/// the request, still gets there with its own next check.
+pub async fn refresh_account() {
+    let told = call_if_running(&Request::RefreshAccount);
+    let _ = tokio::time::timeout(Duration::from_millis(500), told).await;
+}
+
 /// Like `call_if_running`, but reports why it failed. For `agent-mesh kill`, which must say so
 /// when the hub refuses rather than silently doing nothing.
 pub async fn call_existing(request: &Request) -> Result<serde_json::Value, HubError> {
